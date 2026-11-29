@@ -104,14 +104,30 @@ resource "aws_acm_certificate" "cert" {
   }
 }
 
-# Certificate validation via DNS records in the hosted zone
+# Certificate validation via DNS records in the hosted zone.
+# `domain_validation_options` is a set whose contents are only known after apply,
+# so the for_each keys come from the static domain name (the certificate only
+# covers `var.domain`) and the record values are looked up per domain.
 resource "aws_route53_record" "cert_validation" {
   provider = aws.acm
-  name     = aws_acm_certificate.cert.domain_validation_options.0.resource_record_name
-  type     = aws_acm_certificate.cert.domain_validation_options.0.resource_record_type
-  zone_id  = aws_route53_zone.main.id
-  records  = [aws_acm_certificate.cert.domain_validation_options.0.resource_record_value]
-  ttl      = 60
+  for_each = toset([var.domain])
+
+  name = one([
+    for dvo in aws_acm_certificate.cert.domain_validation_options : dvo.resource_record_name
+    if dvo.domain_name == each.key
+  ])
+  type = one([
+    for dvo in aws_acm_certificate.cert.domain_validation_options : dvo.resource_record_type
+    if dvo.domain_name == each.key
+  ])
+  zone_id = aws_route53_zone.main.zone_id
+  records = [
+    one([
+      for dvo in aws_acm_certificate.cert.domain_validation_options : dvo.resource_record_value
+      if dvo.domain_name == each.key
+    ])
+  ]
+  ttl = 60
 }
 
 resource "aws_acm_certificate_validation" "website" {
@@ -119,7 +135,7 @@ resource "aws_acm_certificate_validation" "website" {
   certificate_arn = aws_acm_certificate.cert.arn
 
   validation_record_fqdns = [
-    aws_route53_record.cert_validation.fqdn
+    for record in aws_route53_record.cert_validation : record.fqdn
   ]
 }
 
