@@ -1,0 +1,23 @@
+# Terraform working directories and state
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Variable files may contain environment-specific or sensitive values
+*.tfvars
+*.tfvars.json
+!example.tfvars
+
+# Override files are local-only
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Editor and OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,34 +1,23 @@
-
-# besed on restriction described here https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html
-# we need to use a us provider for the certificates between viewer and cloudfront
+# Providers
+#
+# CloudFront only accepts ACM certificates from us-east-1, so the certificate
+# resources use a dedicated provider alias. All other resources use var.aws_region.
+#
+# Based on the CloudFront requirements for custom domains (HTTPS / certificates):
+# https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html
 provider "aws" {
-  alias = "acm"
+  alias  = "acm"
   region = "us-east-1"
 }
 
-# all other ressources can be generated in europa zone
 provider "aws" {
-  region  = "eu-central-1"
+  region = var.aws_region
 }
 
-# s3 bucket for hosting our static website
+# S3 bucket holding the website files. It is NOT publicly readable: only the
+# CloudFront origin access identity may read objects (see the bucket policy below).
 resource "aws_s3_bucket" "static-website-bucket" {
   bucket = var.domain
-  acl    = "public-read"
-  policy = <<EOF
-{
-    "Version":"2012-10-17",
-    "Statement":[{
-      "Sid":"PublicReadGetObject",
-          "Effect":"Allow",
-        "Principal": "*",
-        "Action":["s3:GetObject"],
-        "Resource":["arn:aws:s3:::${var.domain}/*"
-        ]
-      }
-    ]
-  }
-  EOF
 
   website {
     index_document = "index.html"
@@ -47,6 +36,32 @@ EOF
   }
 }
 
+resource "aws_s3_bucket_public_access_block" "static-website-bucket" {
+  bucket = aws_s3_bucket.static-website-bucket.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_policy" "static-website-bucket" {
+  bucket = aws_s3_bucket.static-website-bucket.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "CloudFrontReadGetObject"
+      Effect    = "Allow"
+      Principal = { AWS = aws_cloudfront_origin_access_identity.default.iam_arn }
+      Action    = ["s3:GetObject"]
+      Resource  = ["${aws_s3_bucket.static-website-bucket.arn}/*"]
+    }]
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.static-website-bucket]
+}
+
 # DNS
 resource "aws_route53_zone" "main" {
   name = var.domain
@@ -54,33 +69,29 @@ resource "aws_route53_zone" "main" {
 
 resource "aws_route53_record" "root_domain" {
   zone_id = aws_route53_zone.main.zone_id
-  name = var.domain
-  type = "A"
+  name    = var.domain
+  type    = "A"
 
   alias {
-    name    = aws_cloudfront_distribution.s3_distribution.domain_name
-    zone_id = aws_cloudfront_distribution.s3_distribution.hosted_zone_id
+    name                   = aws_cloudfront_distribution.s3_distribution.domain_name
+    zone_id                = aws_cloudfront_distribution.s3_distribution.hosted_zone_id
     evaluate_target_health = false
   }
 }
 
+# Explicit NS record for the zone apex, matching the name servers of the hosted zone.
 resource "aws_route53_record" "website-ns" {
   zone_id = aws_route53_zone.main.zone_id
   name    = var.domain
   type    = "NS"
   ttl     = "172800"
 
-  records = [
-    "${aws_route53_zone.main.name_servers.0}",
-    "${aws_route53_zone.main.name_servers.1}",
-    "${aws_route53_zone.main.name_servers.2}",
-    "${aws_route53_zone.main.name_servers.3}",
-  ]
+  records = aws_route53_zone.main.name_servers
 }
 
-# our certificate
+# TLS certificate (must live in us-east-1 for CloudFront)
 resource "aws_acm_certificate" "cert" {
-  provider = aws.acm
+  provider          = aws.acm
   domain_name       = var.domain
   validation_method = "DNS"
 
@@ -89,18 +100,18 @@ resource "aws_acm_certificate" "cert" {
   }
 }
 
-# certificatin validatin is made by DNS
+# Certificate validation via DNS records in the hosted zone
 resource "aws_route53_record" "cert_validation" {
   provider = aws.acm
-  name    = aws_acm_certificate.cert.domain_validation_options.0.resource_record_name
-  type    = aws_acm_certificate.cert.domain_validation_options.0.resource_record_type
-  zone_id = aws_route53_zone.main.id
-  records = [aws_acm_certificate.cert.domain_validation_options.0.resource_record_value]
-  ttl     = 60
+  name     = aws_acm_certificate.cert.domain_validation_options.0.resource_record_name
+  type     = aws_acm_certificate.cert.domain_validation_options.0.resource_record_type
+  zone_id  = aws_route53_zone.main.id
+  records  = [aws_acm_certificate.cert.domain_validation_options.0.resource_record_value]
+  ttl      = 60
 }
 
 resource "aws_acm_certificate_validation" "website" {
-  provider = aws.acm
+  provider        = aws.acm
   certificate_arn = aws_acm_certificate.cert.arn
 
   validation_record_fqdns = [
@@ -109,7 +120,7 @@ resource "aws_acm_certificate_validation" "website" {
 }
 
 resource "aws_cloudfront_origin_access_identity" "default" {
-  comment = ""
+  comment = "Read access to the ${var.domain} website bucket"
 }
 
 # CDN
@@ -133,11 +144,11 @@ resource "aws_cloudfront_distribution" "s3_distribution" {
     compress               = true
     allowed_methods        = ["GET", "HEAD"]
     cached_methods         = ["GET", "HEAD"]
-    // This needs to match the `origin_id` above.
-    target_origin_id       = aws_s3_bucket.static-website-bucket.id
-    min_ttl                = 0
-    default_ttl            = 86400
-    max_ttl                = 31536000
+    # This needs to match the `origin_id` above.
+    target_origin_id = aws_s3_bucket.static-website-bucket.id
+    min_ttl          = 0
+    default_ttl      = 86400
+    max_ttl          = 31536000
 
     forwarded_values {
       query_string = false
@@ -153,10 +164,11 @@ resource "aws_cloudfront_distribution" "s3_distribution" {
     }
   }
 
-  price_class = "PriceClass_200"
+  price_class = var.price_class
 
   viewer_certificate {
-    acm_certificate_arn = aws_acm_certificate.cert.arn
+    # Wait for the DNS validation to finish before CloudFront uses the certificate.
+    acm_certificate_arn = aws_acm_certificate_validation.website.certificate_arn
     ssl_support_method  = "sni-only"
   }
 }

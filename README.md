@@ -1,40 +1,182 @@
-# Overview and motivation
-It seems very easy to host a static website on AWS using a S3 bucket. Nevertheless, if you want to use SSL and a CDN (for TLS offloading and maybe more features), it comes more complex. This motivated me to write a terraform module and provides you a all out-of-the-box a AWS Set Up. This terraform module capsules all necessary ressources you need to host a static website on AWS with following ressources:
-* S3 bucket for hosting your page
-* AWS ACM for providing a certificate to be able to have a secure connectian via https
-* Cloudfront as our CDN
-* DNS via Route53 to have a nameserver with a zone and some records
+# tf-aws-static-website-module
 
-# Prerequirements
-All you need is Terraform v0.12 and an AWS account.
+A Terraform module that hosts a static website on AWS with HTTPS, a CDN and DNS in one step.
 
-# How to use the module?
-Here is an example how to use the module:  
+Serving a static site from S3 is easy, but HTTPS with a custom domain and a CDN takes several
+services that have to be wired together correctly. This module creates all of them for you:
+
 ```
+                    +-----------+        +--------------+         +-----------------+
+ visitor ---HTTPS-->| Route53   |------->| CloudFront   |--OAI--->| S3 bucket       |
+                    | A record  |        | (CDN, TLS)   |         | (private, your  |
+                    +-----------+        +--------------+         |  site files)    |
+                          |                     ^                 +-----------------+
+                          | DNS validation      | certificate
+                          v                     |
+                    +-----------+        +--------------+
+                    | Route53   |<-------| ACM          |
+                    | zone      |        | (us-east-1)  |
+                    +-----------+        +--------------+
+```
+
+## Features
+
+- **S3 bucket** for the website files, with no public access. Only the CloudFront origin access
+  identity (OAI) can read objects.
+- **ACM certificate** for your domain, validated automatically through DNS.
+- **CloudFront distribution** as CDN and TLS terminator. HTTP is redirected to HTTPS, responses are
+  compressed, and IPv6 is enabled.
+- **Route53 hosted zone** with an `A` record for the domain (alias to CloudFront) and the `NS` record
+  for the zone apex.
+- **Outputs** for the bucket name, the CloudFront distribution ID and domain, and the name servers.
+
+## Tech stack
+
+- [Terraform](https://developer.hashicorp.com/terraform) (>= 1.3)
+- [AWS provider](https://registry.terraform.io/providers/hashicorp/aws/latest) (>= 4.0)
+- AWS services: S3, CloudFront, ACM, Route53
+
+## Project structure
+
+| File            | Purpose                                                                  |
+| --------------- | ------------------------------------------------------------------------ |
+| `main.tf`       | Providers and all AWS resources (bucket, DNS, certificate, CDN)          |
+| `variable.tf`   | Input variables                                                          |
+| `outputs.tf`    | Output values                                                            |
+| `versions.tf`   | Required Terraform and provider versions                                 |
+| `.gitignore`    | Ignores local Terraform state, `.terraform/` and variable files          |
+
+## Prerequisites
+
+- Terraform 1.3 or newer
+- An AWS account and credentials that may create S3, CloudFront, ACM and Route53 resources
+  (for example via `AWS_PROFILE` or the `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` environment variables)
+- A domain you control, whose registrar you can change the name servers for
+
+## Usage
+
+Add the module to your Terraform configuration:
+
+```hcl
 module "static-website" {
   source              = "github.com/larswillrich/tf-aws-static-website-module"
   domain              = "yourdomain.com"
   default_root_object = "index.html"
 }
+
+output "name_servers" {
+  value = module.static-website.name_servers
+}
 ```
 
-# Costs
-Many people may wonder what this costs. Here is a roughly estimation.
-* Cloudfront: Using cloud front you will be charged on-demand. But this is comparatively cheap. (ref: https://aws.amazon.com/cloudfront/pricing/)
-  * Regional Data Transfer Out to Internet (per GB): max $0.140 per GB (for the first 10GB)
-  * Regional Data Transfer Out to Origin (per GB): max $0.160 per GB
-  * Request Pricing for All HTTP Methods (per 10,000): max $0.0220 per 10.000 requests.
-* S3: You pay for storage, per requests and for accessibility (ref: https://aws.amazon.com/s3/pricing/)
-  * Storage: First 50 TB / Month	$0.023 per GB
-  * Requests: S3 Standard	max $0.005 per 1.000 requests. (HTTP GET method only $0.0004 per 1.0000)
-  * Data transfer for free to cloudfront 
-* ACM: per issued certificate 1 - 1,000	costs $0.75 per certificate.
-* Route53: 
-  * $0.50 per hosted zone / month for the first 25 hosted zones
-  * $0.40 per million queries - first 1 Billion queries / month
+Then deploy:
 
-Also you need to have a domain and to pay for it. It's depends on the domain how much you pay for this per year. Mostly something between 10 and 30 euro in a year, if this is not a super fany domain.
+```sh
+terraform init
+terraform plan
+terraform apply
+```
 
-To sum up, to use these AWS products you pay as you go. When you're just hosting a website with not a lot traffic, so just say <1.000-10.000 requests, the most expensive things seems to be the certificate and the hosted zone (as one time costs each month). So in sum the costs should be under $2 (+ domain costs) in a month.
+### Step 1: delegate the domain to Route53
 
-Please have in mind: No responsibility is taken for the correctness of this information. All information is subject to change.
+The module creates a Route53 hosted zone. To use it, set the name servers from the `name_servers`
+output as the name servers of your domain at your registrar.
+
+The ACM certificate is validated through DNS. The validation only succeeds once the registrar points
+to the new name servers. **If you apply before delegating the domain, `terraform apply` waits and
+eventually fails on the certificate validation.** In that case, delegate the domain and run
+`terraform apply` again.
+
+### Step 2: upload your website
+
+The module creates the infrastructure but no content. Upload your files to the bucket, then clear the
+CloudFront cache so that new files are served right away:
+
+```sh
+aws s3 sync ./public "s3://$(terraform output -raw bucket_name)" --delete
+aws cloudfront create-invalidation \
+  --distribution-id "$(terraform output -raw cloudfront_distribution_id)" \
+  --paths "/*"
+```
+
+Your site is then available at `https://yourdomain.com`. DNS changes and the first CloudFront
+deployment can take several minutes.
+
+## Configuration
+
+### Input variables
+
+| Name                  | Description                                                                                   | Type     | Default          | Required |
+| --------------------- | --------------------------------------------------------------------------------------------- | -------- | ---------------- | -------- |
+| `domain`              | Domain of the website, e.g. `example.com`. Used for the bucket, zone, certificate and alias. | `string` | -                | yes      |
+| `default_root_object` | Object served for the root URL.                                                               | `string` | `"index.html"`   | no       |
+| `aws_region`          | Region for the S3 bucket and the Route53 zone. ACM always uses `us-east-1`.                   | `string` | `"eu-central-1"` | no       |
+| `price_class`         | CloudFront price class: `PriceClass_100`, `PriceClass_200` or `PriceClass_All`.               | `string` | `"PriceClass_200"` | no     |
+
+### Outputs
+
+| Name                          | Description                                                       |
+| ----------------------------- | ----------------------------------------------------------------- |
+| `bucket_name`                 | Name of the S3 bucket that holds the website files.               |
+| `cloudfront_distribution_id`  | CloudFront distribution ID, used for cache invalidations.         |
+| `cloudfront_domain_name`      | Default `*.cloudfront.net` domain of the distribution.            |
+| `name_servers`                | Name servers of the Route53 hosted zone (set these at your registrar). |
+
+No secrets are needed by the module itself. AWS credentials are read by the AWS provider from the
+standard environment variables or from your AWS profile.
+
+## Notes and limitations
+
+- **Provider configuration in the module.** The module defines its own `aws` providers (region and
+  the `us-east-1` alias for ACM). Terraform therefore needs them at the module level. Calling the
+  module with `count` or `for_each`, or with a different provider configuration, is not supported.
+- **Redirect rules.** The bucket contains a website routing rule that redirects `docs/` to
+  `documents/`. S3 routing rules only apply to the S3 website endpoint, which CloudFront does not
+  use. The rule is kept for compatibility, but it has no effect on the CloudFront URL.
+- **Single domain.** Only `domain` is added to the certificate and the CloudFront aliases. `www.`
+  and other subdomains are not configured.
+- **Resource names.** Changing resource names in `main.tf` makes Terraform destroy and recreate the
+  affected resources.
+
+## Costs
+
+Costs are pay-as-you-go. The figures below are a rough estimate at the time of writing. Check the
+pricing pages for current prices.
+
+* **CloudFront**: charged per use.
+  * Regional data transfer out to the internet: up to $0.140 per GB (first 10 GB).
+  * Regional data transfer out to the origin: up to $0.160 per GB.
+  * HTTP requests: up to $0.0220 per 10,000 requests.
+  * Source: https://aws.amazon.com/cloudfront/pricing/
+* **S3**: storage, requests and data transfer.
+  * Storage: $0.023 per GB per month (first 50 TB).
+  * Requests: up to $0.005 per 1,000 requests (GET requests from CloudFront are cheaper).
+  * Data transfer to CloudFront is free.
+  * Source: https://aws.amazon.com/s3/pricing/
+* **ACM**: certificates are free for public certificates used with CloudFront.
+* **Route53**:
+  * $0.50 per hosted zone per month (first 25 zones).
+  * $0.40 per million queries (first billion queries per month).
+
+Besides the AWS costs, you pay for the domain, typically between 10 and 30 euro per year for
+standard domains.
+
+For a small site with under about 10,000 requests per month, the total is usually a few dollars per
+month, mostly for the hosted zone and the domain.
+
+No responsibility is taken for the correctness of this information.
+
+## Development
+
+Format and validate the code before committing:
+
+```sh
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
+```
+
+## License
+
+No license file is included in this repository. Until one is added, all rights are reserved by the
+author.
