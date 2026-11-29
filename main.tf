@@ -17,11 +17,13 @@ provider "aws" {
 # S3 bucket holding the website files. It is NOT publicly readable: only the
 # CloudFront origin access identity may read objects (see the bucket policy below).
 resource "aws_s3_bucket" "static-website-bucket" {
-  bucket = var.domain
+  bucket        = var.domain
+  force_destroy = var.bucket_force_destroy
+  tags          = var.tags
 
   website {
-    index_document = "index.html"
-    error_document = "error.html"
+    index_document = var.default_root_object
+    error_document = var.error_document
 
     routing_rules = <<EOF
 [{
@@ -65,6 +67,7 @@ resource "aws_s3_bucket_policy" "static-website-bucket" {
 # DNS
 resource "aws_route53_zone" "main" {
   name = var.domain
+  tags = var.tags
 }
 
 resource "aws_route53_record" "root_domain" {
@@ -94,6 +97,7 @@ resource "aws_acm_certificate" "cert" {
   provider          = aws.acm
   domain_name       = var.domain
   validation_method = "DNS"
+  tags              = var.tags
 
   lifecycle {
     create_before_destroy = true
@@ -165,6 +169,23 @@ resource "aws_cloudfront_distribution" "s3_distribution" {
   }
 
   price_class = var.price_class
+  tags        = var.tags
+
+  # The bucket answers missing objects with 403 (no ListBucket permission), so
+  # both codes are mapped to the error document configured for the bucket.
+  custom_error_response {
+    error_code            = 403
+    response_code         = 404
+    response_page_path    = "/${var.error_document}"
+    error_caching_min_ttl = 10
+  }
+
+  custom_error_response {
+    error_code            = 404
+    response_code         = 404
+    response_page_path    = "/${var.error_document}"
+    error_caching_min_ttl = 10
+  }
 
   viewer_certificate {
     # Wait for the DNS validation to finish before CloudFront uses the certificate.

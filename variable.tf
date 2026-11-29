@@ -30,3 +30,26 @@ variable "price_class" {
     error_message = "price_class must be PriceClass_100, PriceClass_200 or PriceClass_All."
   }
 }
+
+variable "error_document" {
+  description = "Object served for missing pages (S3 error document). CloudFront answers 403 and 404 responses with this object and status 404. Relative path, e.g. error.html."
+  type        = string
+  default     = "error.html"
+
+  validation {
+    condition     = length(var.error_document) > 0 && !startswith(var.error_document, "/")
+    error_message = "error_document must be a non-empty object key without a leading slash, e.g. error.html."
+  }
+}
+
+variable "tags" {
+  description = "Tags applied to the S3 bucket, hosted zone, ACM certificate and CloudFront distribution."
+  type        = map(string)
+  default     = {}
+}
+
+variable "bucket_force_destroy" {
+  description = "Delete all objects in the bucket when the bucket is destroyed. Keep false unless the content is disposable."
+  type        = bool
+  default     = false
+}
